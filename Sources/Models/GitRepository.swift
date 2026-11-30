@@ -779,12 +779,7 @@ class GitRepository: ObservableObject {
         if file.staged {
             return await runGitAsync(["diff", "--cached", "--", file.path])
         } else if file.status == .untracked {
-            // For untracked files, show the file content
-            let workingDir = workingDirectory
-            return await Task.detached(priority: .userInitiated) {
-                let filePath = workingDir.appendingPathComponent(file.path)
-                return (try? String(contentsOf: filePath, encoding: .utf8)) ?? ""
-            }.value
+            return await runGitAsync(["diff", "--no-index", "--", "/dev/null", file.path])
         } else {
             return await runGitAsync(["diff", "--", file.path])
         }
@@ -841,22 +836,6 @@ class GitRepository: ObservableObject {
                     size: size
                 )
             }
-    }
-    
-    // Synchronous versions (kept for backward compatibility)
-    func diff(for commit: GitCommit) -> String {
-        return runGit(["show", commit.sha, "--format="])
-    }
-    
-    func diff(for file: ChangedFile) -> String {
-        if file.staged {
-            return runGit(["diff", "--cached", "--", file.path])
-        } else if file.status == .untracked {
-            let filePath = workingDirectory.appendingPathComponent(file.path)
-            return (try? String(contentsOf: filePath, encoding: .utf8)) ?? ""
-        } else {
-            return runGit(["diff", "--", file.path])
-        }
     }
     
     // MARK: - Git Command Execution
