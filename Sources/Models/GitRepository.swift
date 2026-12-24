@@ -41,6 +41,11 @@ class GitRepository: ObservableObject {
     @Published var stagedFiles: [ChangedFile] = []
     @Published var unstagedFiles: [ChangedFile] = []
     
+    // Index reloads can overlap (file watcher + stage/unstage); only newer results may be applied
+    private var indexReloadGeneration = 0
+    private var appliedIndexReloadGeneration = 0
+    private var activeIndexReloads = 0
+    
     private var fileWatcher = DirectoryWatcher()
     private let gitUpdatesPublisher = PassthroughSubject<String, Never>()
     private let repoUpdatesPublisher = PassthroughSubject<(), Never>()
@@ -302,25 +307,58 @@ class GitRepository: ObservableObject {
     
     @MainActor
     func reloadIndexAsync() async {
-        isLoadingIndex = true
-        defer { isLoadingIndex = false }
+        indexReloadGeneration += 1
+        let generation = indexReloadGeneration
+        activeIndexReloads += 1
+        if !isLoadingIndex { isLoadingIndex = true }
+        defer {
+            activeIndexReloads -= 1
+            if activeIndexReloads == 0 { isLoadingIndex = false }
+        }
         
-        // Run all index operations in parallel
-        async let stagedTask = runGitAsync(["diff", "--cached", "--name-status"])
-        async let unstagedTask = runGitAsync(["diff", "--name-status"])
-        async let untrackedTask = runGitAsync(["ls-files", "--others", "--exclude-standard"])
+        // Run all index operations in parallel.
+        // -z gives NUL-separated, unquoted paths, so non-ASCII (e.g. Japanese) and
+        // special characters in file names survive exactly as they are on disk.
+        // Only stdout is parsed, so warnings git prints on stderr can't end up as file entries.
+        async let stagedTask = runGitStdoutAsync(["diff", "--cached", "--name-status", "-z"])
+        async let unstagedTask = runGitStdoutAsync(["diff", "--name-status", "-z"])
+        async let untrackedTask = runGitStdoutAsync(["ls-files", "-z", "--others", "--exclude-standard"])
         
-        let (stagedOutput, unstagedOutput, untrackedOutput) = await (stagedTask, unstagedTask, untrackedTask)
+        let (staged, unstaged, untracked) = await (stagedTask, unstagedTask, untrackedTask)
         
-        stagedFiles = parseChangedFiles(stagedOutput, staged: true)
+        // A reload that started later has already been applied; this result is stale
+        // (e.g. it was read before a `git add` finished) and must not overwrite it.
+        guard generation > appliedIndexReloadGeneration else { return }
+        // Don't replace the lists with garbage parsed from an error message
+        guard staged.status == 0, unstaged.status == 0, untracked.status == 0 else { return }
+        appliedIndexReloadGeneration = generation
         
-        let modifiedFiles = parseChangedFiles(unstagedOutput, staged: false)
-        let untrackedFiles = untrackedOutput.components(separatedBy: "\n")
+        let newStagedFiles = parseChangedFiles(staged.output, staged: true)
+        
+        let modifiedFiles = parseChangedFiles(unstaged.output, staged: false)
+        let untrackedFiles = untracked.output.components(separatedBy: "\0")
             .filter { !$0.isEmpty }
             .map { ChangedFile(path: $0, status: .untracked, staged: false) }
+        let newUnstagedFiles = modifiedFiles + untrackedFiles
         
-        unstagedFiles = modifiedFiles + untrackedFiles
-        hasChanges = !stagedFiles.isEmpty || !unstagedFiles.isEmpty
+        // Publish only real changes so the file lists aren't re-rendered on every refresh
+        if !Self.sameFiles(stagedFiles, newStagedFiles) {
+            stagedFiles = newStagedFiles
+        }
+        if !Self.sameFiles(unstagedFiles, newUnstagedFiles) {
+            unstagedFiles = newUnstagedFiles
+        }
+        let newHasChanges = !newStagedFiles.isEmpty || !newUnstagedFiles.isEmpty
+        if hasChanges != newHasChanges {
+            hasChanges = newHasChanges
+        }
+    }
+    
+    private static func sameFiles(_ lhs: [ChangedFile], _ rhs: [ChangedFile]) -> Bool {
+        lhs.count == rhs.count && zip(lhs, rhs).allSatisfy {
+            $0.path == $1.path && $0.status == $1.status
+                && $0.staged == $1.staged && $0.originalPath == $1.originalPath
+        }
     }
     
     // Legacy sync methods - now just call async versions
@@ -347,15 +385,38 @@ class GitRepository: ObservableObject {
     private func parseChangedFiles(_ output: String, staged: Bool) -> [ChangedFile] {
         // Conflicted files appear twice in `git diff --name-status` (U then M);
         // keep only the first entry per path so the unmerged status wins.
+        //
+        // `--name-status -z` format: <status> NUL <path> NUL, and for renames/copies
+        // <status><score> NUL <old path> NUL <new path> NUL.
         var seen = Set<String>()
-        return output.components(separatedBy: "\n")
-            .filter { !$0.isEmpty }
-            .compactMap { line in
-                let parts = line.components(separatedBy: "\t")
-                guard parts.count >= 2, seen.insert(parts[1]).inserted else { return nil }
-                let status = FileStatus.from(gitStatus: parts[0])
-                return ChangedFile(path: parts[1], status: status, staged: staged)
+        var files: [ChangedFile] = []
+        let fields = output.components(separatedBy: "\0")
+        var index = 0
+        while index < fields.count {
+            let statusField = fields[index]
+            index += 1
+            guard !statusField.isEmpty, index < fields.count else { continue }
+            
+            let status = FileStatus.from(gitStatus: statusField)
+            var originalPath: String?
+            if status == .renamed || status == .copied {
+                originalPath = fields[index]
+                index += 1
+                guard index < fields.count else { break }
             }
+            let path = fields[index]
+            index += 1
+            
+            guard !path.isEmpty, seen.insert(path).inserted else { continue }
+            // A copy leaves its source untouched, so only renames carry the old path along
+            files.append(ChangedFile(
+                path: path,
+                status: status,
+                staged: staged,
+                originalPath: status == .renamed ? originalPath : nil
+            ))
+        }
+        return files
     }
     
     // MARK: - Commit Loading (Async)
@@ -508,41 +569,72 @@ class GitRepository: ObservableObject {
     
     // MARK: - Git Operations (All Async)
     func stage(files: [ChangedFile]) async throws {
-        let paths = files.map { $0.path }
-        _ = await runGitAsync(["add", "--"] + paths)
-        _ = await MainActor.run {
-            Task {
-                await self.reloadIndexAsync()
-            }
+        // An untracked file that vanished since the last refresh would make
+        // `git add` reject the whole batch, so leave those out.
+        let workDir = workingDirectory
+        let paths = files
+            .filter { $0.status != .untracked || Self.itemExists(at: workDir.appendingPathComponent($0.path)) }
+            .flatMap { $0.allPaths }
+        
+        let failure = await runPathCommand(["add"], paths: paths)
+        // Reload before returning so callers see the new lists as soon as we're done
+        await reloadIndexAsync()
+        if let failure {
+            throw GitError.stageFailed(failure)
         }
     }
     
     func unstage(files: [ChangedFile]) async throws {
-        let paths = files.map { $0.path }
-        _ = await runGitAsync(["reset", "HEAD", "--"] + paths)
-        _ = await MainActor.run {
-            Task {
-                await self.reloadIndexAsync()
-            }
+        // No explicit HEAD: plain `git reset -- <paths>` also works before the first commit
+        let failure = await runPathCommand(["reset", "-q"], paths: files.flatMap { $0.allPaths })
+        await reloadIndexAsync()
+        if let failure {
+            throw GitError.unstageFailed(failure)
         }
     }
     
     func discard(files: [ChangedFile]) async throws {
         let paths = files.filter { $0.status != .untracked }.map { $0.path }
-        if !paths.isEmpty {
-            _ = await runGitAsync(["checkout", "--"] + paths)
-        }
+        let failure = await runPathCommand(["checkout"], paths: paths)
         
         // For untracked files, delete them
         for file in files where file.status == .untracked {
             try? FileManager.default.removeItem(at: workingDirectory.appendingPathComponent(file.path))
         }
         
-        _ = await MainActor.run {
-            Task {
-                await self.reloadIndexAsync()
+        await reloadIndexAsync()
+        if let failure {
+            throw GitError.discardFailed(failure)
+        }
+    }
+    
+    /// Runs a path-taking git command (`add`, `reset`, `checkout`) for the given paths.
+    /// Returns nil on success, or git's error output for whatever could not be processed.
+    ///
+    /// If the batch is rejected (git refuses the whole batch when a single path is bad),
+    /// the paths are retried one by one so one bad entry doesn't block the others.
+    private func runPathCommand(_ arguments: [String], paths: [String]) async -> String? {
+        var seen = Set<String>()
+        let uniquePaths = paths.filter { seen.insert($0).inserted }
+        guard !uniquePaths.isEmpty else { return nil }
+        
+        let batch = await runGitWithPathsAsync(arguments, paths: uniquePaths)
+        if batch.status == 0 { return nil }
+        guard uniquePaths.count > 1 else { return batch.output }
+        
+        var errors: [String] = []
+        for path in uniquePaths {
+            let result = await runGitWithPathsAsync(arguments, paths: [path])
+            if result.status != 0 {
+                errors.append(result.output.trimmingCharacters(in: .whitespacesAndNewlines))
             }
         }
+        return errors.isEmpty ? nil : errors.joined(separator: "\n")
+    }
+    
+    /// lstat-based existence check, so dangling symlinks still count as existing
+    private static func itemExists(at url: URL) -> Bool {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil
     }
     
     func commit(message: String, amend: Bool = false) async throws {
@@ -776,12 +868,14 @@ class GitRepository: ObservableObject {
     }
     
     func diffAsync(for file: ChangedFile) async -> String {
+        // --literal-pathspecs: file names containing *, ?, [ or a leading : are not patterns.
+        // Renames pass both paths so git can still pair them up as a rename.
         if file.staged {
-            return await runGitAsync(["diff", "--cached", "--", file.path])
+            return await runGitAsync(["--literal-pathspecs", "diff", "--cached", "--"] + file.allPaths)
         } else if file.status == .untracked {
             return await runGitAsync(["diff", "--no-index", "--", "/dev/null", file.path])
         } else {
-            return await runGitAsync(["diff", "--", file.path])
+            return await runGitAsync(["--literal-pathspecs", "diff", "--"] + file.allPaths)
         }
     }
     
@@ -803,7 +897,7 @@ class GitRepository: ObservableObject {
     
     /// Get file tree for a specific commit
     func getTreeAsync(for commit: GitCommit) async -> [TreeEntry] {
-        let output = await runGitAsync(["ls-tree", "-r", "--long", commit.sha])
+        let output = await runGitAsync(["ls-tree", "-r", "--long", "-z", commit.sha])
         return parseTreeOutput(output)
     }
     
@@ -813,21 +907,22 @@ class GitRepository: ObservableObject {
     }
     
     private func parseTreeOutput(_ output: String) -> [TreeEntry] {
-        return output.components(separatedBy: "\n")
+        // NUL-separated (-z) so paths are never quoted or escaped by git
+        return output.components(separatedBy: "\0")
             .filter { !$0.isEmpty }
             .compactMap { line -> TreeEntry? in
                 // Format: <mode> <type> <object> <size>\t<path>
                 // Example: 100644 blob abc123 1234    src/main.swift
-                let parts = line.components(separatedBy: "\t")
-                guard parts.count >= 2 else { return nil }
+                // Split at the first tab only: the path itself may contain tabs
+                guard let tabIndex = line.firstIndex(of: "\t") else { return nil }
                 
-                let metaParts = parts[0].components(separatedBy: " ").filter { !$0.isEmpty }
+                let metaParts = line[..<tabIndex].components(separatedBy: " ").filter { !$0.isEmpty }
                 guard metaParts.count >= 4 else { return nil }
                 
                 let mode = metaParts[0]
                 let type = metaParts[1] // blob or tree
                 let size = Int(metaParts[3]) ?? 0
-                let path = parts[1]
+                let path = String(line[line.index(after: tabIndex)...])
                 
                 return TreeEntry(
                     mode: mode,
@@ -855,6 +950,49 @@ class GitRepository: ObservableObject {
         }
     }
     
+    /// Like runGitWithStatusAsync, but returns stdout only (stderr is dropped) - for machine-parsed output
+    private func runGitStdoutAsync(_ arguments: [String]) async -> (output: String, status: Int32) {
+        let workDir = workingDirectory
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = Self.executeGitRaw(arguments: arguments, workingDirectory: workDir)
+                continuation.resume(returning: (result.stdout, result.status))
+            }
+        }
+    }
+    
+    /// Runs a git command whose paths are fed through stdin (NUL-separated) instead of argv.
+    ///
+    /// Process re-encodes arguments in decomposed (NFD) form, which can stop names such as
+    /// "が.txt" from matching what git has in its index. Stdin keeps the exact bytes git
+    /// reported, and also avoids the argument-length limit with thousands of files.
+    /// Retries briefly when another git process is holding index.lock.
+    private func runGitWithPathsAsync(_ arguments: [String], paths: [String]) async -> (output: String, status: Int32) {
+        let workDir = workingDirectory
+        let fullArguments = ["--literal-pathspecs"] + arguments + ["--pathspec-from-file=-", "--pathspec-file-nul"]
+        let input = Data(paths.map { $0 + "\0" }.joined().utf8)
+        
+        var result: (output: String, status: Int32) = ("", -1)
+        for attempt in 0..<5 {
+            if attempt > 0 {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+            result = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(returning: Self.executeGitWithStatus(
+                        arguments: fullArguments,
+                        workingDirectory: workDir,
+                        standardInput: input
+                    ))
+                }
+            }
+            if result.status == 0 || !result.output.contains("index.lock") {
+                break
+            }
+        }
+        return result
+    }
+    
     /// Synchronous git execution - only use from background threads
     private func runGitSync(_ arguments: [String]) -> String {
         return Self.executeGit(arguments: arguments, workingDirectory: workingDirectory)
@@ -865,13 +1003,29 @@ class GitRepository: ObservableObject {
         executeGitWithStatus(arguments: arguments, workingDirectory: workingDirectory).output
     }
     
-    private static func executeGitWithStatus(arguments: [String], workingDirectory: URL) -> (output: String, status: Int32) {
+    private static func executeGitWithStatus(
+        arguments: [String],
+        workingDirectory: URL,
+        standardInput: Data? = nil
+    ) -> (output: String, status: Int32) {
+        let result = executeGitRaw(arguments: arguments, workingDirectory: workingDirectory, standardInput: standardInput)
+        return (result.stdout + result.stderr, result.status)
+    }
+    
+    private static func executeGitRaw(
+        arguments: [String],
+        workingDirectory: URL,
+        standardInput: Data? = nil
+    ) -> (stdout: String, stderr: String, status: Int32) {
         let process = Process()
         let pipe = Pipe()
         let errorPipe = Pipe()
+        let inputPipe = standardInput != nil ? Pipe() : nil
         
         process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        process.arguments = arguments
+        // core.quotepath=false: print non-ASCII paths (e.g. Japanese file names) as UTF-8
+        // instead of octal escapes like "\346\227\245" in diffs and other output.
+        process.arguments = ["-c", "core.quotepath=false"] + arguments
         process.currentDirectoryURL = workingDirectory
         // Background status/diff refreshes must not take index.lock, or a concurrent commit fails.
         var environment = ProcessInfo.processInfo.environment
@@ -879,9 +1033,23 @@ class GitRepository: ObservableObject {
         process.environment = environment
         process.standardOutput = pipe
         process.standardError = errorPipe
+        if let inputPipe {
+            process.standardInput = inputPipe
+        }
         
         do {
             try process.run()
+            
+            if let inputPipe, let standardInput {
+                let writer = inputPipe.fileHandleForWriting
+                // If git exits early, writing must fail with an error rather than raise SIGPIPE
+                _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+                // Feed stdin from another thread so a large path list can't block the reads below
+                DispatchQueue.global(qos: .userInitiated).async {
+                    try? writer.write(contentsOf: standardInput)
+                    try? writer.close()
+                }
+            }
             
             // Read data BEFORE waiting for exit to prevent deadlock when buffer fills up
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
@@ -889,12 +1057,14 @@ class GitRepository: ObservableObject {
             
             process.waitUntilExit()
             
-            let output = String(data: data, encoding: .utf8) ?? ""
-            let errorOutput = String(data: errorData, encoding: .utf8) ?? ""
+            // Lossy decoding: a single non-UTF-8 byte (e.g. a Shift_JIS file in a diff)
+            // must not blank out the entire output.
+            let output = String(decoding: data, as: UTF8.self)
+            let errorOutput = String(decoding: errorData, as: UTF8.self)
             
-            return (output + errorOutput, process.terminationStatus)
+            return (output, errorOutput, process.terminationStatus)
         } catch {
-            return ("Error: \(error.localizedDescription)", -1)
+            return ("", "Error: \(error.localizedDescription)", -1)
         }
     }
     
@@ -961,6 +1131,9 @@ class GitRepository: ObservableObject {
 // MARK: - Git Errors
 enum GitError: LocalizedError {
     case notARepository
+    case stageFailed(String)
+    case unstageFailed(String)
+    case discardFailed(String)
     case commitFailed(String)
     case checkoutFailed(String)
     case branchCreationFailed(String)
@@ -976,6 +1149,12 @@ enum GitError: LocalizedError {
         switch self {
         case .notARepository:
             return "Not a valid Git repository"
+        case .stageFailed(let msg):
+            return "Stage failed: \(msg)"
+        case .unstageFailed(let msg):
+            return "Unstage failed: \(msg)"
+        case .discardFailed(let msg):
+            return "Discard failed: \(msg)"
         case .commitFailed(let msg):
             return "Commit failed: \(msg)"
         case .checkoutFailed(let msg):

@@ -68,6 +68,16 @@ struct ChangedFile: Identifiable, Hashable {
     let path: String
     let status: FileStatus
     var staged: Bool
+    /// Previous path for renamed/copied entries (nil otherwise)
+    var originalPath: String? = nil
+    
+    /// Every path this entry touches in the index (new path, plus the old one for renames)
+    var allPaths: [String] {
+        if let originalPath, originalPath != path {
+            return [originalPath, path]
+        }
+        return [path]
+    }
     
     // Stable ID based on path and staged status
     var id: String {

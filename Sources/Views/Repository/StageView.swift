@@ -21,15 +21,6 @@ struct StageView: View {
     @FocusState private var isCommitMessageFocused: Bool
     @ObservedObject private var llmService = LocalLLMService.shared
     
-    // Helper computed properties for selected files
-    private var selectedUnstagedFiles: [ChangedFile] {
-        repository.unstagedFiles.filter { selectedUnstagedFileIDs.contains($0.id) }
-    }
-    
-    private var selectedStagedFiles: [ChangedFile] {
-        repository.stagedFiles.filter { selectedStagedFileIDs.contains($0.id) }
-    }
-    
     private var isMultipleSelection: Bool {
         selectedUnstagedFileIDs.count > 1 || selectedStagedFileIDs.count > 1
     }
@@ -91,8 +82,8 @@ struct StageView: View {
                     FileListView(
                         files: repository.unstagedFiles,
                         selectedFileIDs: $selectedUnstagedFileIDs,
-                        onDoubleClick: {
-                            stageSelectedUnstagedFiles()
+                        onDoubleClick: { files in
+                            stageFiles(files)
                         },
                         onDiscard: { files in
                             discardFiles(files)
@@ -209,8 +200,8 @@ struct StageView: View {
                     FileListView(
                         files: repository.stagedFiles,
                         selectedFileIDs: $selectedStagedFileIDs,
-                        onDoubleClick: {
-                            unstageSelectedStagedFiles()
+                        onDoubleClick: { files in
+                            unstageFiles(files)
                         }
                     )
                 }
@@ -255,6 +246,19 @@ struct StageView: View {
                 diffLoadTask?.cancel()
                 isLoadingDiff = false
                 diffContent = ""
+            }
+        }
+        .onChange(of: repository.unstagedFiles.map(\.id)) { _, ids in
+            // Drop selections for files that are no longer in the list
+            let remaining = selectedUnstagedFileIDs.intersection(ids)
+            if remaining != selectedUnstagedFileIDs {
+                selectedUnstagedFileIDs = remaining
+            }
+        }
+        .onChange(of: repository.stagedFiles.map(\.id)) { _, ids in
+            let remaining = selectedStagedFileIDs.intersection(ids)
+            if remaining != selectedStagedFileIDs {
+                selectedStagedFileIDs = remaining
             }
         }
         .toolbar {
@@ -315,52 +319,54 @@ struct StageView: View {
         }
     }
     
-    private func stageFile(_ file: ChangedFile) {
-        Task {
-            try? await repository.stage(files: [file])
-        }
-    }
-    
-    private func unstageFile(_ file: ChangedFile) {
-        Task {
-            try? await repository.unstage(files: [file])
-        }
-    }
-    
-    private func stageSelectedUnstagedFiles() {
-        let filesToStage = selectedUnstagedFiles
-        guard !filesToStage.isEmpty else { return }
+    /// Stages exactly the given files (the list view decides which ones a double-click means).
+    private func stageFiles(_ files: [ChangedFile]) {
+        guard !files.isEmpty else { return }
+        let ids = Set(files.map(\.id))
         
         Task {
-            try? await repository.stage(files: filesToStage)
+            do {
+                try await repository.stage(files: files)
+            } catch {
+                await MainActor.run { showError(error, title: "Stage Failed") }
+            }
             await MainActor.run {
-                selectedUnstagedFileIDs = []
+                // Deselect only what was staged; a selection made in the meantime stays intact
+                selectedUnstagedFileIDs.subtract(ids)
             }
         }
     }
     
-    private func unstageSelectedStagedFiles() {
-        let filesToUnstage = selectedStagedFiles
-        guard !filesToUnstage.isEmpty else { return }
+    private func unstageFiles(_ files: [ChangedFile]) {
+        guard !files.isEmpty else { return }
+        let ids = Set(files.map(\.id))
         
         Task {
-            try? await repository.unstage(files: filesToUnstage)
+            do {
+                try await repository.unstage(files: files)
+            } catch {
+                await MainActor.run { showError(error, title: "Unstage Failed") }
+            }
             await MainActor.run {
-                selectedStagedFileIDs = []
+                selectedStagedFileIDs.subtract(ids)
             }
         }
     }
     
     private func stageAll() {
-        Task {
-            try? await repository.stage(files: repository.unstagedFiles)
-        }
+        stageFiles(repository.unstagedFiles)
     }
     
     private func unstageAll() {
-        Task {
-            try? await repository.unstage(files: repository.stagedFiles)
-        }
+        unstageFiles(repository.stagedFiles)
+    }
+    
+    private func showError(_ error: Error, title: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = error.localizedDescription
+        alert.alertStyle = .warning
+        alert.runModal()
     }
     
     private func generateAICommitMessage() {
@@ -455,7 +461,11 @@ struct StageView: View {
         
         if alert.runModal() == .alertFirstButtonReturn {
             Task {
-                try? await repository.discard(files: files)
+                do {
+                    try await repository.discard(files: files)
+                } catch {
+                    await MainActor.run { showError(error, title: "Discard Failed") }
+                }
                 await MainActor.run {
                     for file in files {
                         selectedUnstagedFileIDs.remove(file.id)
@@ -473,7 +483,9 @@ struct StageView: View {
 struct FileListView: NSViewRepresentable {
     let files: [ChangedFile]
     @Binding var selectedFileIDs: Set<String>
-    let onDoubleClick: () -> Void
+    /// Called with the files a double-click applies to: the whole selection when the
+    /// double-clicked row is part of it, otherwise just that row.
+    let onDoubleClick: ([ChangedFile]) -> Void
     var onDiscard: (([ChangedFile]) -> Void)? = nil
     
     func makeNSView(context: Context) -> NSScrollView {
@@ -482,7 +494,7 @@ struct FileListView: NSViewRepresentable {
         scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
         
-        let tableView = NSTableView()
+        let tableView = FileTableView()
         tableView.style = .plain
         tableView.backgroundColor = .clear
         tableView.selectionHighlightStyle = .regular
@@ -503,6 +515,9 @@ struct FileListView: NSViewRepresentable {
         tableView.dataSource = context.coordinator
         tableView.doubleAction = #selector(Coordinator.handleDoubleClick(_:))
         tableView.target = context.coordinator
+        tableView.onMouseDown = { [weak coordinator = context.coordinator] event in
+            coordinator?.handleMouseDown(event)
+        }
         
         // Add menu for right-click
         if onDiscard != nil {
@@ -523,18 +538,25 @@ struct FileListView: NSViewRepresentable {
         guard let tableView = scrollView.documentView as? NSTableView else { return }
         
         let oldFiles = context.coordinator.files
-        let filesChanged = files.map { $0.id } != oldFiles.map { $0.id }
+        let filesChanged = files.count != oldFiles.count || zip(files, oldFiles).contains {
+            $0.id != $1.id || $0.status != $1.status
+        }
         
         context.coordinator.files = files
-        context.coordinator.selectedFileIDs = selectedFileIDs
         context.coordinator.onDoubleClick = onDoubleClick
         context.coordinator.onDiscard = onDiscard
+        let binding = $selectedFileIDs
         context.coordinator.updateSelection = { newSelection in
-            // Use binding directly - this is a struct so no weak reference needed
-            DispatchQueue.main.async {
-                self.selectedFileIDs = newSelection
+            // Applied synchronously: a deferred update leaves a window in which a re-render
+            // (or a double-click) still sees the previous selection.
+            if binding.wrappedValue != newSelection {
+                binding.wrappedValue = newSelection
             }
         }
+        
+        // Everything below is programmatic; it must not be reported back as a user selection
+        context.coordinator.isUpdatingSelection = true
+        defer { context.coordinator.isUpdatingSelection = false }
         
         // Only reload if files changed
         if filesChanged {
@@ -547,30 +569,41 @@ struct FileListView: NSViewRepresentable {
         })
         
         if tableView.selectedRowIndexes != selectedIndices {
-            context.coordinator.isUpdatingSelection = true
             tableView.selectRowIndexes(selectedIndices, byExtendingSelection: false)
-            context.coordinator.isUpdatingSelection = false
         }
     }
     
     func makeCoordinator() -> Coordinator {
-        Coordinator(files: files, selectedFileIDs: selectedFileIDs, onDoubleClick: onDoubleClick, onDiscard: onDiscard)
+        Coordinator(files: files, onDoubleClick: onDoubleClick, onDiscard: onDiscard)
     }
     
     class Coordinator: NSObject, NSTableViewDelegate, NSTableViewDataSource {
         var files: [ChangedFile]
-        var selectedFileIDs: Set<String>
-        var onDoubleClick: () -> Void
+        var onDoubleClick: ([ChangedFile]) -> Void
         var onDiscard: (([ChangedFile]) -> Void)?
         var updateSelection: ((Set<String>) -> Void)?
         weak var tableView: NSTableView?
         var isUpdatingSelection = false
+        /// Selection as it was when the current click sequence started. The first click of a
+        /// double-click may already have changed the selection (collapsed it to one row, or
+        /// toggled the row with Cmd), so the double-click handler falls back to this snapshot.
+        private var selectionBeforeClick = Set<String>()
         
-        init(files: [ChangedFile], selectedFileIDs: Set<String>, onDoubleClick: @escaping () -> Void, onDiscard: (([ChangedFile]) -> Void)?) {
+        init(files: [ChangedFile], onDoubleClick: @escaping ([ChangedFile]) -> Void, onDiscard: (([ChangedFile]) -> Void)?) {
             self.files = files
-            self.selectedFileIDs = selectedFileIDs
             self.onDoubleClick = onDoubleClick
             self.onDiscard = onDiscard
+        }
+        
+        private func selectedIDs(in tableView: NSTableView) -> Set<String> {
+            Set(tableView.selectedRowIndexes.compactMap { row in
+                row >= 0 && row < files.count ? files[row].id : nil
+            })
+        }
+        
+        func handleMouseDown(_ event: NSEvent) {
+            guard event.clickCount == 1, let tableView else { return }
+            selectionBeforeClick = selectedIDs(in: tableView)
         }
         
         func numberOfRows(in tableView: NSTableView) -> Int {
@@ -638,20 +671,28 @@ struct FileListView: NSViewRepresentable {
         func tableViewSelectionDidChange(_ notification: Notification) {
             guard !isUpdatingSelection else { return }
             guard let tableView = notification.object as? NSTableView else { return }
-            let selectedRows = tableView.selectedRowIndexes
-            var newSelection = Set<String>()
-            for row in selectedRows {
-                if row < files.count {
-                    newSelection.insert(files[row].id)
-                }
-            }
-            updateSelection?(newSelection)
+            updateSelection?(selectedIDs(in: tableView))
         }
         
         @objc func handleDoubleClick(_ sender: NSTableView) {
-            if sender.clickedRow >= 0 {
-                onDoubleClick()
+            let row = sender.clickedRow
+            guard row >= 0 && row < files.count else { return }
+            let clickedID = files[row].id
+            
+            // Work from what the table shows right now rather than from SwiftUI state,
+            // which can lag behind or have been reset by an earlier stage operation.
+            let current = selectedIDs(in: sender)
+            let targetIDs: Set<String>
+            if current.count > 1 && current.contains(clickedID) {
+                targetIDs = current
+            } else if selectionBeforeClick.count > 1 && selectionBeforeClick.contains(clickedID) {
+                targetIDs = selectionBeforeClick
+            } else {
+                targetIDs = [clickedID]
             }
+            selectionBeforeClick = []
+            
+            onDoubleClick(files.filter { targetIDs.contains($0.id) })
         }
         
         @objc func handleDiscard(_ sender: NSMenuItem) {
@@ -669,6 +710,17 @@ struct FileListView: NSViewRepresentable {
                 onDiscard?([file])
             }
         }
+    }
+}
+
+/// Table view that reports mouse-downs before handling them, so the coordinator can
+/// snapshot the selection before a click changes it.
+final class FileTableView: NSTableView {
+    var onMouseDown: ((NSEvent) -> Void)?
+    
+    override func mouseDown(with event: NSEvent) {
+        onMouseDown?(event)
+        super.mouseDown(with: event)
     }
 }
 
