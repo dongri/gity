@@ -25,241 +25,38 @@ struct StageView: View {
         selectedUnstagedFileIDs.count > 1 || selectedStagedFileIDs.count > 1
     }
     
+    // The body is split into small pieces on purpose: as one expression it was too
+    // large for the Swift type checker ("unable to type-check this expression in reasonable time").
     var body: some View {
         VSplitView {
-            // Diff view at top
-            ZStack {
-                if isMultipleSelection {
-                    // Multiple selection - don't show diff
-                    VStack {
-                        Image(systemName: "doc.on.doc")
-                            .font(.system(size: 48))
-                            .foregroundColor(.secondary)
-                        Text("\(selectedUnstagedFileIDs.count + selectedStagedFileIDs.count) files selected")
-                            .font(.headline)
-                            .foregroundColor(.secondary)
-                        Text("Double-click to stage/unstage all selected files")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color(nsColor: .textBackgroundColor))
-                } else {
-                    DiffView(content: diffContent, filePath: selectedFile?.path)
-                        .opacity(isLoadingDiff ? 0.3 : 1.0)
-                }
-                
-                if isLoadingDiff && !isMultipleSelection {
-                    ProgressView("Loading diff...")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color.black.opacity(0.1))
-                }
-            }
-            .frame(minHeight: 100, idealHeight: 250)
-            
+            diffPane
+                .frame(minHeight: 100, idealHeight: 250)
+
             // Bottom section: File lists and commit message
             HSplitView {
-                // Unstaged changes
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack {
-                        Text("Unstaged Changes")
-                            .font(.headline)
-                        
-                        Spacer()
-                        
-                        if !repository.unstagedFiles.isEmpty {
-                            Button("Stage All") {
-                                stageAll()
-                            }
-                            .buttonStyle(.borderless)
-                            .font(.caption)
-                            .pointingHandCursor()
-                        }
-                    }
-                    .padding(8)
-                    .background(Color(nsColor: .controlBackgroundColor))
-                    
-                    FileListView(
-                        files: repository.unstagedFiles,
-                        selectedFileIDs: $selectedUnstagedFileIDs,
-                        onDoubleClick: { files in
-                            stageFiles(files)
-                        },
-                        onDiscard: { files in
-                            discardFiles(files)
-                        }
-                    )
-                }
-                .frame(minWidth: 150, idealWidth: 200)
-                
-                // Commit message
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack {
-                        Text("Commit Message")
-                            .font(.headline)
-                        
-                        Spacer()
-                        
-                        if llmService.isDownloading {
-                            Text("Downloading Model: \(Int(llmService.downloadProgress * 100))%")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        } else if llmService.isGenerating {
-                            Text("Generating...")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        } else {
-                            HStack(spacing: 8) {
-                                if llmService.isModelDownloaded(id: llmService.selectedModelId) {
-                                    Button(action: {
-                                        generateAICommitMessage()
-                                    }) {
-                                        Label("Generate", systemImage: "sparkles")
-                                            .labelStyle(.titleAndIcon)
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .font(.caption)
-                                    .pointingHandCursor()
-                                    .help("Generate commit message from staged changes")
-                                    
-                                    // Settings button (always shown)
-                                    Button(action: {
-                                        openSettings()
-                                    }) {
-                                        Image(systemName: "gearshape")
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .font(.caption)
-                                    .pointingHandCursor()
-                                    .help("Select AI Model")
-                                } else {
-                                    Button(action: {
-                                        openSettings()
-                                    }) {
-                                        Label("Download AI Model", systemImage: "arrow.down.circle")
-                                            .labelStyle(.titleAndIcon)
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .font(.caption)
-                                    .pointingHandCursor()
-                                    .help("Go to Settings to download an AI model")
-                                }
-                            }
-                        }
-                    }
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(nsColor: .controlBackgroundColor))
-                    
-                    TextEditor(text: $commitMessage)
-                        .font(.system(.body, design: .monospaced))
-                        .scrollContentBackground(.hidden)
-                        .background(Color(nsColor: .textBackgroundColor))
-                        .focused($isCommitMessageFocused)
-                    
-                    HStack {
-                        Toggle("Amend", isOn: $isAmend)
-                            .toggleStyle(.checkbox)
-                            .pointingHandCursor()
-                        
-                        Spacer()
-                        
-                        Button("Commit") {
-                            commitChanges()
-                        }
-                        .keyboardShortcut(.return, modifiers: .command)
-                        .buttonStyle(.borderedProminent)
-                        .pointingHandCursor()
-                        .disabled(!canCommit)
-                    }
-                    .padding(8)
-                    .background(Color(nsColor: .controlBackgroundColor))
-                }
-                .frame(minWidth: 180, idealWidth: 280)
-                
-                // Staged changes
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack {
-                        Text("Staged Changes")
-                            .font(.headline)
-                        
-                        Spacer()
-                        
-                        if !repository.stagedFiles.isEmpty {
-                            Button("Unstage All") {
-                                unstageAll()
-                            }
-                            .buttonStyle(.borderless)
-                            .font(.caption)
-                            .pointingHandCursor()
-                        }
-                    }
-                    .padding(8)
-                    .background(Color(nsColor: .controlBackgroundColor))
-                    
-                    FileListView(
-                        files: repository.stagedFiles,
-                        selectedFileIDs: $selectedStagedFileIDs,
-                        onDoubleClick: { files in
-                            unstageFiles(files)
-                        }
-                    )
-                }
-                .frame(minWidth: 150, idealWidth: 200)
+                unstagedPane
+                    .frame(minWidth: 150, idealWidth: 200)
+
+                commitPane
+                    .frame(minWidth: 180, idealWidth: 280)
+
+                stagedPane
+                    .frame(minWidth: 150, idealWidth: 200)
             }
             .frame(minHeight: 120, idealHeight: 200)
         }
         .frame(minWidth: 600, minHeight: 400)
         .onChange(of: selectedUnstagedFileIDs) { _, newIDs in
-            if !newIDs.isEmpty {
-                selectedStagedFileIDs = []
-                diffLoadTask?.cancel()
-                
-                // Only load diff for single selection
-                if newIDs.count == 1, let fileID = newIDs.first,
-                   let file = repository.unstagedFiles.first(where: { $0.id == fileID }) {
-                    loadDiffAsync(for: file)
-                } else {
-                    isLoadingDiff = false
-                    diffContent = ""
-                }
-            } else if selectedStagedFileIDs.isEmpty {
-                diffLoadTask?.cancel()
-                isLoadingDiff = false
-                diffContent = ""
-            }
+            unstagedSelectionChanged(newIDs)
         }
         .onChange(of: selectedStagedFileIDs) { _, newIDs in
-            if !newIDs.isEmpty {
-                selectedUnstagedFileIDs = []
-                diffLoadTask?.cancel()
-                
-                // Only load diff for single selection
-                if newIDs.count == 1, let fileID = newIDs.first,
-                   let file = repository.stagedFiles.first(where: { $0.id == fileID }) {
-                    loadDiffAsync(for: file)
-                } else {
-                    isLoadingDiff = false
-                    diffContent = ""
-                }
-            } else if selectedUnstagedFileIDs.isEmpty {
-                diffLoadTask?.cancel()
-                isLoadingDiff = false
-                diffContent = ""
-            }
+            stagedSelectionChanged(newIDs)
         }
-        .onChange(of: repository.unstagedFiles.map(\.id)) { _, ids in
-            // Drop selections for files that are no longer in the list
-            let remaining = selectedUnstagedFileIDs.intersection(ids)
-            if remaining != selectedUnstagedFileIDs {
-                selectedUnstagedFileIDs = remaining
-            }
+        .onChange(of: unstagedFileIDs) { _, ids in
+            pruneUnstagedSelection(keeping: ids)
         }
-        .onChange(of: repository.stagedFiles.map(\.id)) { _, ids in
-            let remaining = selectedStagedFileIDs.intersection(ids)
-            if remaining != selectedStagedFileIDs {
-                selectedStagedFileIDs = remaining
-            }
+        .onChange(of: stagedFileIDs) { _, ids in
+            pruneStagedSelection(keeping: ids)
         }
         .toolbar {
             ToolbarItem(placement: .status) {
@@ -275,18 +72,273 @@ struct StageView: View {
             }
         }
         .onChange(of: llmService.errorMessage) { _, errorMsg in
-            if let errorMsg = errorMsg {
-                // We need to run this on main thread, but onChange is already on main actor context?
-                // runModal blocks, so usually safer to use alert(item:) modifier in SwiftUI,
-                // but for now keeping consistent with other parts of the app using NSAlert.runModal()
-                // Be careful not to block UI updates.
-                // Better approach for SwiftUI is to use .alert()
-                 let alert = NSAlert()
-                 alert.messageText = "AI Generation Error"
-                 alert.informativeText = errorMsg
-                 alert.runModal()
+            showAIGenerationError(errorMsg)
+        }
+    }
+
+    // MARK: - Subviews
+
+    /// Diff view at top
+    private var diffPane: some View {
+        ZStack {
+            if isMultipleSelection {
+                // Multiple selection - don't show diff
+                VStack {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 48))
+                        .foregroundColor(.secondary)
+                    Text("\(selectedUnstagedFileIDs.count + selectedStagedFileIDs.count) files selected")
+                        .font(.headline)
+                        .foregroundColor(.secondary)
+                    Text("Double-click to stage/unstage all selected files")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(nsColor: .textBackgroundColor))
+            } else {
+                DiffView(content: diffContent, filePath: selectedFile?.path)
+                    .opacity(isLoadingDiff ? 0.3 : 1.0)
+            }
+
+            if isLoadingDiff && !isMultipleSelection {
+                ProgressView("Loading diff...")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.black.opacity(0.1))
             }
         }
+    }
+
+    /// Unstaged changes
+    private var unstagedPane: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Unstaged Changes")
+                    .font(.headline)
+
+                Spacer()
+
+                if !repository.unstagedFiles.isEmpty {
+                    Button("Stage All") {
+                        stageAll()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .pointingHandCursor()
+                }
+            }
+            .padding(8)
+            .background(Color(nsColor: .controlBackgroundColor))
+
+            FileListView(
+                files: repository.unstagedFiles,
+                selectedFileIDs: $selectedUnstagedFileIDs,
+                onDoubleClick: { files in
+                    stageFiles(files)
+                },
+                onDiscard: { files in
+                    discardFiles(files)
+                }
+            )
+        }
+    }
+
+    /// Commit message
+    private var commitPane: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Commit Message")
+                    .font(.headline)
+
+                Spacer()
+
+                aiControls
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(nsColor: .controlBackgroundColor))
+
+            TextEditor(text: $commitMessage)
+                .font(.system(.body, design: .monospaced))
+                .scrollContentBackground(.hidden)
+                .background(Color(nsColor: .textBackgroundColor))
+                .focused($isCommitMessageFocused)
+
+            HStack {
+                Toggle("Amend", isOn: $isAmend)
+                    .toggleStyle(.checkbox)
+                    .pointingHandCursor()
+
+                Spacer()
+
+                Button("Commit") {
+                    commitChanges()
+                }
+                .keyboardShortcut(.return, modifiers: .command)
+                .buttonStyle(.borderedProminent)
+                .pointingHandCursor()
+                .disabled(!canCommit)
+            }
+            .padding(8)
+            .background(Color(nsColor: .controlBackgroundColor))
+        }
+    }
+
+    /// AI commit message status / buttons shown in the commit message header
+    @ViewBuilder
+    private var aiControls: some View {
+        if llmService.isDownloading {
+            Text("Downloading Model: \(Int(llmService.downloadProgress * 100))%")
+                .font(.caption)
+                .foregroundColor(.secondary)
+        } else if llmService.isGenerating {
+            Text("Generating...")
+                .font(.caption)
+                .foregroundColor(.secondary)
+        } else {
+            HStack(spacing: 8) {
+                if llmService.isModelDownloaded(id: llmService.selectedModelId) {
+                    Button(action: {
+                        generateAICommitMessage()
+                    }) {
+                        Label("Generate", systemImage: "sparkles")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .pointingHandCursor()
+                    .help("Generate commit message from staged changes")
+
+                    // Settings button (always shown)
+                    Button(action: {
+                        openSettings()
+                    }) {
+                        Image(systemName: "gearshape")
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .pointingHandCursor()
+                    .help("Select AI Model")
+                } else {
+                    Button(action: {
+                        openSettings()
+                    }) {
+                        Label("Download AI Model", systemImage: "arrow.down.circle")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .pointingHandCursor()
+                    .help("Go to Settings to download an AI model")
+                }
+            }
+        }
+    }
+
+    /// Staged changes
+    private var stagedPane: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Staged Changes")
+                    .font(.headline)
+
+                Spacer()
+
+                if !repository.stagedFiles.isEmpty {
+                    Button("Unstage All") {
+                        unstageAll()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .pointingHandCursor()
+                }
+            }
+            .padding(8)
+            .background(Color(nsColor: .controlBackgroundColor))
+
+            FileListView(
+                files: repository.stagedFiles,
+                selectedFileIDs: $selectedStagedFileIDs,
+                onDoubleClick: { files in
+                    unstageFiles(files)
+                }
+            )
+        }
+    }
+
+    // MARK: - Change handlers
+
+    private var unstagedFileIDs: [String] {
+        repository.unstagedFiles.map(\.id)
+    }
+
+    private var stagedFileIDs: [String] {
+        repository.stagedFiles.map(\.id)
+    }
+
+    private func unstagedSelectionChanged(_ newIDs: Set<String>) {
+        if !newIDs.isEmpty {
+            selectedStagedFileIDs = []
+            diffLoadTask?.cancel()
+
+            // Only load diff for single selection
+            if newIDs.count == 1, let fileID = newIDs.first,
+               let file = repository.unstagedFiles.first(where: { $0.id == fileID }) {
+                loadDiffAsync(for: file)
+            } else {
+                isLoadingDiff = false
+                diffContent = ""
+            }
+        } else if selectedStagedFileIDs.isEmpty {
+            diffLoadTask?.cancel()
+            isLoadingDiff = false
+            diffContent = ""
+        }
+    }
+
+    private func stagedSelectionChanged(_ newIDs: Set<String>) {
+        if !newIDs.isEmpty {
+            selectedUnstagedFileIDs = []
+            diffLoadTask?.cancel()
+
+            // Only load diff for single selection
+            if newIDs.count == 1, let fileID = newIDs.first,
+               let file = repository.stagedFiles.first(where: { $0.id == fileID }) {
+                loadDiffAsync(for: file)
+            } else {
+                isLoadingDiff = false
+                diffContent = ""
+            }
+        } else if selectedUnstagedFileIDs.isEmpty {
+            diffLoadTask?.cancel()
+            isLoadingDiff = false
+            diffContent = ""
+        }
+    }
+
+    /// Drops selections for files that are no longer in the unstaged list
+    private func pruneUnstagedSelection(keeping ids: [String]) {
+        let remaining = selectedUnstagedFileIDs.intersection(ids)
+        if remaining != selectedUnstagedFileIDs {
+            selectedUnstagedFileIDs = remaining
+        }
+    }
+
+    /// Drops selections for files that are no longer in the staged list
+    private func pruneStagedSelection(keeping ids: [String]) {
+        let remaining = selectedStagedFileIDs.intersection(ids)
+        if remaining != selectedStagedFileIDs {
+            selectedStagedFileIDs = remaining
+        }
+    }
+
+    private func showAIGenerationError(_ errorMsg: String?) {
+        guard let errorMsg = errorMsg else { return }
+        // runModal blocks; kept consistent with the other NSAlert.runModal() call sites in the app.
+        let alert = NSAlert()
+        alert.messageText = "AI Generation Error"
+        alert.informativeText = errorMsg
+        alert.runModal()
     }
     
     private var canCommit: Bool {
